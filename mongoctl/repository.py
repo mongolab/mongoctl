@@ -17,6 +17,7 @@ from utils import (
 
 from mongodb_version import is_supported_mongo_version, is_valid_version
 from mongo_uri_tools import is_cluster_mongo_uri, mask_mongo_uri
+import mongo_utils
 
 DEFAULT_SERVERS_FILE = "servers.config"
 
@@ -59,7 +60,6 @@ def get_mongoctl_database():
 
     log_verbose("Connecting to mongoctl db...")
     try:
-
         client = _db_repo_connect()
         # issue a call to server to ensure it connects
         client.get_database("admin").command({"ping": 1})
@@ -104,11 +104,7 @@ def _db_repo_connect():
     uri = db_conf["databaseURI"]
     client_args = {"read_preference": pymongo.read_preferences.ReadPreference.PRIMARY_PREFERRED}
 
-    if pymongo.get_version_string().startswith("3.2"):
-        ## TODO XXX MAYBE? This makes things much slower
-        client_args["serverSelectionTimeoutMS"] = 1
-
-    client = pymongo.MongoClient(uri, **client_args)
+    client = mongo_utils.mongo_client(uri, **client_args)
 
     return client
 
@@ -509,7 +505,7 @@ def lookup_cluster_by_shard(shard):
 def validate_server(server):
     errors = []
 
-    version = server.get_mongo_version()
+    version = server.get_configured_mongo_version()
     # None versions are ok
     if version is not None:
         if not is_valid_version(version):

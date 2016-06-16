@@ -27,14 +27,13 @@ from mongoctl.utils import (
 )
 from tail_log import tail_server_log, stop_tailing
 from mongoctl.commands.command_utils import (
-    get_mongo_executable, VERSION_PREF_EXACT
+    get_mongo_executable, VersionPreference
     )
 
 from mongoctl.prompt import prompt_confirm
 
 from mongoctl.objects.mongod import MongodServer
 from mongoctl.objects.mongos import MongosServer
-from mongoctl.objects.server import set_server_connection_timeout
 
 import mongoctl.mongoctl_command_config
 from mongoctl.mongoctl_signal import register_mongoctl_signal_handler, exit_mongoctl
@@ -52,7 +51,7 @@ PROCESS_LIMITS = [
 ]
 
 # mongo connection timeout for the start operation.
-START_CONN_TIMEOUT = 10 * 60 * 1000
+START_CONN_TIMEOUT_MS = 10 * 60 * 1000
 
 # Max time to wait for server to be online (i.e running and accepting connection) after start
 SERVER_ONLINE_TIMEOUT = 20 * 60
@@ -111,7 +110,7 @@ def dry_run_start_server_cmd(server, options_override=None, standalone=False):
 ###############################################################################
 def start_server(server, options_override=None, rs_add=False, no_init=False, standalone=False):
     # set the timeout to 10 minutes for this server
-    set_server_connection_timeout(START_CONN_TIMEOUT)
+    server.connection_timeout_ms = START_CONN_TIMEOUT_MS
 
     do_start_server(server,
                     options_override=options_override,
@@ -136,7 +135,8 @@ def do_start_server(server, options_override=None, rs_add=False, no_init=False, 
                  server.id)
         # always call post server start if the server is already started
         # the post server start steps should be idempotent
-        _post_server_start(server, server.get_pid(), rs_add=rs_add, no_init=no_init)
+        _post_server_start(server, server.get_pid(), rs_add=rs_add, no_init=no_init,
+                           standalone=standalone)
         return
     elif "timedOut" in status:
         raise MongoctlException("Unable to start server: Server '%s' seems to"
@@ -233,8 +233,10 @@ def _post_mongod_server_start(server, server_pid, **kwargs):
         # sleep for a couple of seconds for the server to catch
         time.sleep(2)
 
-        maybe_config_server_repl_set(server, rs_add=kwargs.get("rs_add"),
-                                     no_init=kwargs.get("no_init"))
+        # skip repl init if running in standalone mode
+        if not kwargs.get("standalone"):
+            maybe_config_server_repl_set(server, rs_add=kwargs.get("rs_add"),
+                                         no_init=kwargs.get("no_init"))
 
         # prepare the server
         prepare_mongod_server(server)
@@ -380,7 +382,8 @@ def _start_server_process_4real(server, options_override=None, standalone=False)
 
     parent_mongod = create_subprocess(start_cmd,
                                       stdout=child_process_out,
-                                      preexec_fn=server_process_preexec)
+                                      preexec_fn=server_process_preexec,
+                                      close_fds=True)
 
     # check if the process was created successfully
 
@@ -625,14 +628,14 @@ def get_server_executable(server):
 def get_mongod_executable(server):
     mongod_exe = get_mongo_executable(server.get_mongo_version_info(),
                                       'mongod',
-                                      version_check_pref=VERSION_PREF_EXACT)
+                                      version_check_pref=VersionPreference.EXACT)
     return mongod_exe.path
 
 ###############################################################################
 def get_mongos_executable(server):
     mongos_exe = get_mongo_executable(server.get_mongo_version_info(),
                                       'mongos',
-                                      version_check_pref=VERSION_PREF_EXACT)
+                                      version_check_pref=VersionPreference.EXACT)
     return mongos_exe.path
 
 

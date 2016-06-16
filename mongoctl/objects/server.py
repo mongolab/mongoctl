@@ -5,7 +5,7 @@ import os
 import mongoctl.repository as repository
 
 from base import DocumentWrapper
-from mongoctl.utils import resolve_path, document_pretty_string, is_host_local
+from mongoctl.utils import resolve_path, document_pretty_string, is_host_local, timedelta_total_seconds
 import pymongo
 
 from pymongo.errors import AutoReconnect, OperationFailure, ConnectionFailure
@@ -27,6 +27,10 @@ from mongoctl import config
 from mongoctl import users
 from mongoctl.mongodb_version import MongoDBEdition, make_version_info
 
+import ssl
+
+from mongoctl import mongo_utils
+
 ###############################################################################
 # CONSTANTS
 ###############################################################################
@@ -40,10 +44,6 @@ KEY_FILE_NAME = "keyFile"
 
 # This is mongodb's default port
 DEFAULT_PORT = 27017
-
-# db connection timeout, 10 seconds
-CONN_TIMEOUT = 10000
-
 
 REPL_KEY_SUPPORTED_VERSION = '2.0.0'
 
@@ -59,16 +59,6 @@ USE_ALT_ADDRESS = None
 ###############################################################################
 VERSION_2_6 = make_version_info("2.6.0")
 VERSION_3_0 = make_version_info("3.0.0")
-
-###############################################################################
-DEFAULT_CLIENT_OPTIONS = {
-    "socketTimeoutMS": CONN_TIMEOUT,
-    "connectTimeoutMS": CONN_TIMEOUT
-}
-
-if pymongo.get_version_string().startswith("3.2"):
-    ## TODO XXX MAYBE? This makes things much slower
-    DEFAULT_CLIENT_OPTIONS["serverSelectionTimeoutMS"] = 1
 
 ###############################################################################
 class ClientSslMode(object):
@@ -94,6 +84,9 @@ class Server(DocumentWrapper):
         self._mongodb_edition = None
         self._cluster = None
         self._connection_address = None
+        # default connection timeout
+
+        self._connection_timeout_ms = None
 
     ###########################################################################
     # Properties
@@ -161,7 +154,7 @@ class Server(DocumentWrapper):
         log_debug("prefer_use_ssl() Checking if we prefer ssl for '%s'" %
                   self.id)
         try:
-            ping(self.new_mongo_client(ssl=True, **DEFAULT_CLIENT_OPTIONS))
+            self.new_ssl_test_mongo_client()
             return True
         except (OperationFailure, AutoReconnect), ofe:
             log_exception(ofe)
@@ -170,18 +163,6 @@ class Server(DocumentWrapper):
         except ConnectionFailure, ce:
             if "SSL handshake failed" in str(ce):
                 return False
-
-
-
-
-
-    ###########################################################################
-    def ssl_key_file(self):
-        return self.get_cmd_option("sslKeyFile") is not None
-
-    ###########################################################################
-    def ssl_cert_file(self):
-        return self.get_cmd_option("sslCertFile") is not None
 
     ###########################################################################
     def get_default_key_file_path(self):
@@ -280,19 +261,28 @@ class Server(DocumentWrapper):
         if self._mongo_version:
             return self._mongo_version
 
-        mongo_version = None
+        mongo_version = self.read_current_mongo_version()
+
+        if not mongo_version:
+            mongo_version = self.get_configured_mongo_version()
+
+        self._mongo_version = mongo_version
+
+        return self._mongo_version
+
+    ###########################################################################
+    def get_configured_mongo_version(self):
+        return self.get_property("mongoVersion")
+
+    ###########################################################################
+    def read_current_mongo_version(self):
         if self.is_online():
             try:
-                mongo_version = self.get_mongo_client().server_info()['version']
+                return self.get_mongo_client().server_info()['version']
             except Exception, e:
                 log_exception(e)
 
-        if not mongo_version:
-            mongo_version = self.get_property("mongoVersion")
-
-        self._mongo_version = mongo_version
-        return self._mongo_version
-
+        return None
 
     ###########################################################################
     def get_mongodb_edition(self):
@@ -360,6 +350,7 @@ class Server(DocumentWrapper):
         # connection address
         if "port" in options_overrides:
             self._connection_address = None
+
 
     ###########################################################################
     def export_cmd_options(self, options_override=None):
@@ -501,6 +492,8 @@ class Server(DocumentWrapper):
             need_auth = False
         else:
             need_auth = self.command_needs_auth(dbname, cmd)
+        log_verbose("Server '%s': DB Command requested on db %s, need auth ? %s, command: %s" %
+                    (self.id, dbname, need_auth, document_pretty_string(cmd)))
         db = self.get_db(dbname, no_auth=not need_auth)
         try:
             return db.command(cmd)
@@ -544,7 +537,7 @@ class Server(DocumentWrapper):
         # if we have the system user then always auth with it
         if local_user and users.is_system_user(local_user["username"]) and dbname != "local":
             local_db = self.get_db("local", retry=retry)
-            return local_db.connection[dbname]
+            return local_db.client.get_database(dbname)
 
         is_system_user = (login_user and
                           users.is_system_user(login_user.get("username")))
@@ -560,7 +553,7 @@ class Server(DocumentWrapper):
              not self.supports_local_users())):
             # if this passes then we are authed!
             admin_db = self.get_db("admin", retry=retry)
-            return admin_db.connection[dbname]
+            return admin_db.client.get_database(dbname)
 
         # no retries on local db, so if we fail to auth to local we always
         # attempt to use admin
@@ -573,7 +566,7 @@ class Server(DocumentWrapper):
                 not auth_success
             and dbname != "admin"):
             admin_db = self.get_db("admin", retry=retry)
-            return admin_db.connection[dbname]
+            return admin_db.client.get_database(dbname)
 
         if auth_success:
             return db
@@ -659,15 +652,22 @@ class Server(DocumentWrapper):
 
     ###########################################################################
     def is_online(self):
+        log_debug("(BEGIN) is_online() for %s" % self.id)
+        start_date = datetime.datetime.now()
+        result = False
         try:
-            ping(self.get_mongo_client())
-            return True
+            self.new_default_mongo_client()
+            result = True
         except (OperationFailure, AutoReconnect), ofe:
             log_exception(ofe)
-            return "refused" not in str(ofe)
+            result = "refused" not in str(ofe)
         except ConnectionFailure, cfe:
             log_exception(cfe)
-            return "connection closed" in str(cfe)
+            result = "connection closed" in str(cfe)
+
+        duration = timedelta_total_seconds(datetime.datetime.now() - start_date)
+        log_debug("(BEGIN) is_online() for %s finished in %s seconds" % (self.id, duration))
+        return result
 
     ###########################################################################
     def can_function(self):
@@ -728,7 +728,7 @@ class Server(DocumentWrapper):
         status = {}
         ## check if the server is online
         try:
-            ping(self.get_mongo_client())
+            self.new_default_mongo_client()
             status['connection'] = True
 
             # grab status summary if it was specified + if i am not an arbiter
@@ -774,22 +774,33 @@ class Server(DocumentWrapper):
     ###########################################################################
     def get_mongo_client(self):
         if self._mongo_client is None:
-            client_params = self.get_client_params()
-            self._mongo_client = self.new_mongo_client(**client_params)
+            self._mongo_client = self.new_default_mongo_client()
 
         return self._mongo_client
 
     ###########################################################################
+    def new_default_mongo_client(self):
+        client_params = self.get_client_params()
+        return self.new_mongo_client(**client_params)
+
+    ###########################################################################
     def new_mongo_client(self, **kwargs):
         address = self.get_connection_address()
-        return pymongo.MongoClient(address, **kwargs)
+        kwargs = kwargs or {}
+        if self.connection_timeout_ms:
+            kwargs["connectTimeoutMS"] = self.connection_timeout_ms
+
+        return mongo_utils.mongo_client(address, **kwargs)
+
+    ###########################################################################
+    def new_ssl_test_mongo_client(self):
+        options = {"ssl": True}
+        return self.new_mongo_client(**options)
 
     ###########################################################################
     def get_client_params(self):
         params = {}
-        params.update(DEFAULT_CLIENT_OPTIONS)
         params.update(self.get_client_ssl_params())
-
         return params
 
     ###########################################################################
@@ -805,7 +816,7 @@ class Server(DocumentWrapper):
         elif client_ssl_mode == ClientSslMode.ALLOW:
             try:
                 # attempt a plain connection
-                ping(self.new_mongo_client())
+                self.new_mongo_client()
                 use_ssl = False
             except Exception, e:
                 use_ssl = True
@@ -814,7 +825,7 @@ class Server(DocumentWrapper):
             ## PREFER
             try:
                 # attempt an ssl connection
-                ping(self.new_mongo_client(ssl=True))
+                self.new_ssl_test_mongo_client()
                 use_ssl = True
             except Exception, e:
                 use_ssl = False
@@ -823,11 +834,17 @@ class Server(DocumentWrapper):
         if use_ssl:
             ssl_params["ssl"] = True
 
-        if self.ssl_cert_file():
-            ssl_params["ssl_keyfile"] = self.ssl_key_file()
-            ssl_params["ssl_certfile"] = self.ssl_cert_file()
-
         return ssl_params
+
+
+    ###########################################################################
+    @property
+    def connection_timeout_ms(self):
+        return self._connection_timeout_ms
+
+    @connection_timeout_ms.setter
+    def connection_timeout_ms(self, val):
+        self._connection_timeout_ms = val
 
     ###########################################################################
     def get_connection_address(self):
@@ -862,7 +879,7 @@ class Server(DocumentWrapper):
         try:
             log_verbose("Checking if server '%s' is accessible on "
                         "address '%s'" % (self.id, address))
-            ping(pymongo.MongoClient(address, **DEFAULT_CLIENT_OPTIONS))
+            mongo_utils.mongo_client(address)
             return True
         except Exception, e:
             log_exception(e)
@@ -872,11 +889,13 @@ class Server(DocumentWrapper):
 
     ###########################################################################
     def get_rs_config(self):
+        rs_conf = None
         try:
             if self.version_greater_than_3_0():
-                return self.db_command(SON([('replSetGetConfig', 1)]), "admin")["config"]
+                rs_conf = self.db_command(SON([('replSetGetConfig', 1)]), "admin")["config"]
             else:
-                return self.get_db('local')['system.replset'].find_one()
+                rs_conf = self.get_db('local')['system.replset'].find_one()
+
         except (Exception,RuntimeError), e:
             log_debug("Error whille trying to read rs config from "
                       "server '%s': %s" % (self.id, e))
@@ -886,7 +905,10 @@ class Server(DocumentWrapper):
             else:
                 log_verbose("Cannot get rs config from server '%s'. "
                             "cause: %s" % (self.id, e))
-                return None
+
+        log_verbose("get_rs_config() for server '%s': Returning: %s" % (self.id, document_pretty_string(rs_conf)))
+
+        return rs_conf
 
     ###########################################################################
     def validate_local_op(self, op):
@@ -1015,13 +1037,3 @@ def set_client_ssl_mode(mode):
 
     global CLIENT_SSL_MODE
     CLIENT_SSL_MODE = mode
-
-
-###############################################################################
-def set_server_connection_timeout(timeout):
-    global CONN_TIMEOUT
-    CONN_TIMEOUT = timeout
-
-###############################################################################
-def ping(mongo_client):
-    return mongo_client.get_database("admin").command({"ping": 1})
